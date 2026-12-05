@@ -77,6 +77,7 @@ h1 { font-size: 20px; margin: 0 0 4px; }
 }
 .brand { font-weight: 800; font-size: 18px; flex: 1 1 auto; }
 .who { font-size: 13px; opacity: .9; max-width: 38vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who.shared { white-space: normal; max-width: 54vw; line-height: 1.25; font-size: 12px; overflow: hidden; }
 .hbtn { min-height: 44px; background: rgba(255,255,255,.16); color: #fff; font-size: 15px; }
 #main { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 12px; }
 .screen { display: none; max-width: 560px; margin: 0 auto; }
@@ -270,6 +271,10 @@ body.is-test { padding-top: 32px; box-sizing: border-box; }
           <label for="sel-outlet">Outlet</label>
           <select id="sel-outlet"></select>
           <p id="mark-as" class="hint mark-as"></p>
+          <div id="shared-name-wrap" hidden>
+            <label for="in-staff-name">Your name</label>
+            <input id="in-staff-name" type="text" autocomplete="name" maxlength="60" placeholder="Type your own name">
+          </div>
           <div id="e-mark" class="etext" role="alert"></div>
           <button id="btn-mark" class="btn pay" type="button">Mark as used</button>
           <div id="mark-confirm" class="confirm" hidden>
@@ -398,7 +403,7 @@ body.is-test { padding-top: 32px; box-sizing: border-box; }
  * Attaches a VCH object to the global scope (this / window / global).
  */
 var VCH = (function () {
-  var APP_VERSION = '0.3.0';
+  var APP_VERSION = '0.4.0';
   var TZ_NAME = 'Asia/Kuching';
   var TZ_OFFSET_MINUTES = 480; // Asia/Kuching / Kuala Lumpur (UTC+8, no daylight saving)
   var DAY_MS = 86400000;
@@ -413,6 +418,10 @@ var VCH = (function () {
   var DEFAULT_API_URL = '__TEST_API_URL__';
 
   var RELEASE_NOTES = [
+    { version: '0.4.0', date: '2026-12-05', notes: [
+      'Shared IDs (for example East Malaysia Vouchers) ask the person to type their own name when marking a voucher used.',
+      'The sheet records the typed name, the shared ID, and the shared account name in a new Shared ID used column.'
+    ] },
     { version: '0.3.0', date: '2026-12-05', notes: [
       'Managers can paste many voucher codes at once, or generate a batch of unique codes to copy or download.',
       'A real (non-test) build is prepared for go-live, with no TEST banner and no seeded test vouchers.'
@@ -771,13 +780,13 @@ var VCH = (function () {
 
   /* ---------------- voucher status ---------------- */
   /**
-   * f: { status, usedOutlet, usedAt, usedBy, usedById, expires } as read from the sheet (any cell types).
+   * f: { status, usedOutlet, usedAt, usedBy, usedById, sharedIdUsed, expires } as read from the sheet (any cell types).
    * Order: Cancelled/Void, then Used, then Expired, then Valid.
    * A recorded use always beats expiry. The app (staff and manager) cannot mark an expired
    * voucher used; only a hand edit on the Vouchers sheet can (Keith, 5 Dec 2026).
    * A row is Used when, after trim and ignoring case:
    *   - Status is exactly Used, Yes, Redeemed, Claimed or Done, or
-   *   - any of Used at outlet, Used date time, Used by (name) or Used by ID is filled in
+   *   - any of Used at outlet, Used date time, Used by (name), Used by ID or Shared ID used is filled in
    *   (the other use columns may be blank; a hand-typed date is fine, even if unreadable).
    */
   function voucherState(f, nowMs) {
@@ -785,10 +794,8 @@ var VCH = (function () {
     var exp = expiryMs(parseDateTime(f.expires));
     var out = { state: 'valid', expiresMs: exp };
     if (CANCELLED_WORDS.indexOf(st) >= 0) { out.state = 'cancelled'; return out; }
-    var hasUse = String(f.usedOutlet == null ? '' : f.usedOutlet).trim() !== '' ||
-      String(f.usedAt == null ? '' : f.usedAt).trim() !== '' ||
-      String(f.usedBy == null ? '' : f.usedBy).trim() !== '' ||
-      String(f.usedById == null ? '' : f.usedById).trim() !== '';
+    function filled(v) { return String(v == null ? '' : v).trim() !== ''; }
+    var hasUse = filled(f.usedOutlet) || filled(f.usedAt) || filled(f.usedBy) || filled(f.usedById) || filled(f.sharedIdUsed);
     if (USED_WORDS.indexOf(st) >= 0 || hasUse) { out.state = 'used'; return out; }
     if (exp == null) { out.state = 'badexpiry'; return out; }
     if (nowMs > exp) { out.state = 'expired'; return out; }
@@ -803,6 +810,12 @@ var VCH = (function () {
   }
 
   function isManagerRole(role) { return MANAGER_ROLES.indexOf(String(role || '')) >= 0; }
+  // Core checkLogin `shared` flag: true|false, missing = false. Also accepts "true" / 1.
+  function isShared(v) {
+    if (v === true || v === 1) return true;
+    if (typeof v === 'string' && /^true$/i.test(v.trim())) return true;
+    return false;
+  }
 
   // access / apps may be an array, a comma-separated string, or missing (older Core).
   function normalizeList(v) {
@@ -896,6 +909,7 @@ var VCH = (function () {
     voucherState: voucherState,
     stateTitle: stateTitle,
     isManagerRole: isManagerRole,
+    isShared: isShared,
     isApiUrlUnset: isApiUrlUnset,
     normalizeList: normalizeList,
     listHas: listHas,
@@ -927,6 +941,7 @@ var VCH_APP = (function () {
   var LS_OUTLET = 'vch_test_outlet';
   var SS_TOKEN = 'vch_test_token';
   var SS_USER = 'vch_test_user';
+  var SS_SHARED_NAME = 'vch_test_shared_name';
   var QCC_SESSION = 'qcc_session';
   var QCC_SESSION_ENV = 'test';
 
@@ -993,6 +1008,7 @@ var VCH_APP = (function () {
       access: VCH.normalizeList(login.access),
       apps: VCH.normalizeList(login.apps),
       sites: VCH.normalizeList(login.sites),
+      shared: VCH.isShared(login.shared),
       pinHash: String(login.pinHash).toLowerCase(),
       deviceId: String(state.deviceId || ''),
       createdAt: Date.now(),
@@ -1063,7 +1079,13 @@ var VCH_APP = (function () {
     var logged = !!(state.token && state.user);
     var who = $('who');
     who.hidden = !logged;
-    who.textContent = logged ? state.user.name : '';
+    if (logged && state.user.shared) {
+      who.textContent = 'Logged in with shared ID: ' + (state.user.name || '');
+      who.classList.add('shared');
+    } else {
+      who.textContent = logged ? (state.user.name || '') : '';
+      who.classList.remove('shared');
+    }
     var modeBtn = $('btn-mode');
     var canManage = logged && state.user.canManage;
     modeBtn.hidden = !canManage || id === 'screen-setup' || id === 'screen-login';
@@ -1141,6 +1163,7 @@ var VCH_APP = (function () {
       name: res.name,
       role: res.role,
       canManage: !!res.canManage,
+      shared: VCH.isShared(res.shared),
       apps: res.apps || [],
       access: res.access || [],
       expiresAt: res.expiresAt
@@ -1162,6 +1185,7 @@ var VCH_APP = (function () {
     state.lastList = null;
     ssSet(SS_TOKEN, '');
     ssSet(SS_USER, '');
+    ssSet(SS_SHARED_NAME, '');
     clearHubSession();
     if ($('m-list')) $('m-list').innerHTML = '';
     setText('m-counts', '');
@@ -1208,7 +1232,7 @@ var VCH_APP = (function () {
         if (res && res.ok) {
           state.user = {
             id: res.id, name: res.name, role: res.role, canManage: !!res.canManage,
-            apps: res.apps || [], access: res.access || [], expiresAt: res.expiresAt
+            shared: VCH.isShared(res.shared), apps: res.apps || [], access: res.access || [], expiresAt: res.expiresAt
           };
           ssSet(SS_USER, JSON.stringify(state.user));
           showScreen('screen-check');
@@ -1242,6 +1266,32 @@ var VCH_APP = (function () {
       .catch(function () { return false; });
   }
 
+  function isSharedUser() { return !!(state.user && state.user.shared); }
+  function rememberedSharedName() {
+    try {
+      var raw = ssGet(SS_SHARED_NAME);
+      if (!raw) return '';
+      var o = JSON.parse(raw);
+      if (!o || o.id !== (state.user && state.user.id)) return '';
+      return String(o.name || '');
+    } catch (e) { return ''; }
+  }
+  function rememberSharedName(name) {
+    if (!state.user || !state.user.shared) return;
+    ssSet(SS_SHARED_NAME, JSON.stringify({ id: state.user.id, name: name || '' }));
+  }
+  function typedStaffName() { return VCH.cleanName($('in-staff-name') && $('in-staff-name').value); }
+  function prepareMarkName() {
+    var shared = isSharedUser();
+    show('shared-name-wrap', shared);
+    show('mark-as', !shared);
+    if ($('in-staff-name')) {
+      $('in-staff-name').classList.remove('err');
+      if (shared) $('in-staff-name').value = rememberedSharedName();
+    }
+    if (!shared) setText('mark-as', 'Marking as ' + (state.user && state.user.name ? state.user.name : '') + '.');
+  }
+
   /* ---------- staff: check and mark ---------- */
   function clearResult() {
     state.current = null;
@@ -1267,7 +1317,7 @@ var VCH_APP = (function () {
     setText('res-msg', res.message || '');
     if (status === 'valid') {
       fillOutletSelect($('sel-outlet'), $('sel-outlet').value || lsGet(LS_OUTLET));
-      setText('mark-as', 'Marking as ' + (state.user && state.user.name ? state.user.name : '') + '.');
+      prepareMarkName();
       show('mark-form', true);
     }
     if (res.paused) setText('e-check', res.message);
@@ -1295,9 +1345,15 @@ var VCH_APP = (function () {
   function askConfirm() {
     setText('e-mark', '');
     var outlet = $('sel-outlet').value;
-    var name = state.user && state.user.name ? state.user.name : '';
     $('sel-outlet').classList.toggle('err', !outlet);
     if (!outlet) { setText('e-mark', 'Choose the outlet.'); return; }
+    var name = state.user && state.user.name ? state.user.name : '';
+    if (isSharedUser()) {
+      name = typedStaffName();
+      if ($('in-staff-name')) $('in-staff-name').classList.toggle('err', !VCH.validName(name));
+      if (!VCH.validName(name)) { setText('e-mark', 'Type your name.'); return; }
+      rememberSharedName(name);
+    }
     setText('confirm-text', 'Mark ' + state.current.code + ' as used at ' + outlet + ' by ' + name + '? Staff cannot undo this.');
     show('mark-confirm', true);
     show('btn-mark', false);
@@ -1315,7 +1371,9 @@ var VCH_APP = (function () {
     var outlet = $('sel-outlet').value;
     state.busy = true;
     busy('btn-confirm', true, 'Marking…');
-    api('markUsed', withToken({ code: state.current.code, outlet: outlet }))
+    var payload = { code: state.current.code, outlet: outlet };
+    if (isSharedUser()) payload.staffName = typedStaffName();
+    api('markUsed', withToken(payload))
       .then(function (res) {
         $('sel-outlet').disabled = false;
         if (sessionEnded(res)) return;
@@ -1436,6 +1494,7 @@ var VCH_APP = (function () {
     var items = [['Description', v.description], ['Expires', v.expiresText]];
     if (v.status === 'used') {
       items.push(['Used at', v.usedOutlet], ['Used date time', v.usedAtText], ['Used by', v.usedBy], ['Used by ID', v.usedById]);
+      if (v.sharedIdUsed) items.push(['Shared ID used', v.sharedIdUsed]);
       if (v.markedByManager) items.push(['Marked by manager', 'Yes' + (v.managerName ? ' (' + v.managerName + (v.managerId ? ', ' + v.managerId : '') + ')' : '')]);
     }
     items.push(['Created', (v.createdAtText || '') + (v.createdBy ? ' by ' + v.createdBy : '')], ['Note', v.note]);
@@ -1760,6 +1819,10 @@ var VCH_APP = (function () {
     $('btn-confirm-cancel').addEventListener('click', cancelConfirm);
     $('btn-another').addEventListener('click', another);
     $('sel-outlet').addEventListener('change', function () { $('sel-outlet').classList.remove('err'); });
+    if ($('in-staff-name')) $('in-staff-name').addEventListener('input', function () {
+      $('in-staff-name').classList.remove('err');
+      if (isSharedUser()) rememberSharedName(typedStaffName());
+    });
     $('btn-url').addEventListener('click', saveUrl);
     enter('in-url', saveUrl);
     $('btn-mode').addEventListener('click', function () {
