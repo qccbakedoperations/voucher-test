@@ -143,6 +143,10 @@ h1 { font-size: 20px; margin: 0 0 4px; }
   min-height: 40px;
   font-family: Consolas, Menlo, monospace;
 }
+.login-who { text-align: center; font-weight: 700; margin: 0; min-height: 0; }
+.login-who:empty { display: none; }
+.link-btn { display: block; margin: 10px auto 0; background: none; border: 0; color: var(--accent); font-size: 15px; font-weight: 700; text-decoration: underline; cursor: pointer; padding: 6px; }
+.link-btn[hidden] { display: none; }
 .pin-hidden {
   position: absolute;
   left: -9999px;
@@ -226,12 +230,13 @@ body.is-test { padding-top: 32px; box-sizing: border-box; }
       </div>
     </section>
 
-    <!-- Sign in with 5-digit QCC ID -->
+    <!-- Sign in: 5-digit QCC ID, then 6-digit PIN -->
     <section id="screen-login" class="screen">
       <div class="card">
         <h1>Sign in</h1>
-        <p class="hint">Type your 5-digit QCC ID.</p>
-        <div id="pin-display" class="pin-display" aria-live="polite">•••••</div>
+        <p id="login-hint" class="hint">Type your 5-digit QCC ID.</p>
+        <p id="login-who" class="login-who"></p>
+        <div id="pin-display" class="pin-display" aria-live="polite">○○○○○</div>
         <input id="in-id" class="pin-hidden" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="5" autocomplete="off" aria-label="QCC ID">
         <div id="pin-pad" class="pad" role="group" aria-label="Number pad">
           <button type="button" data-k="1">1</button>
@@ -248,6 +253,7 @@ body.is-test { padding-top: 32px; box-sizing: border-box; }
           <button type="button" data-k="go" class="pad-go">OK</button>
         </div>
         <div id="e-login" class="etext" role="alert"></div>
+        <button type="button" id="btn-login-back" class="link-btn" hidden>Use different ID</button>
       </div>
     </section>
 
@@ -403,7 +409,7 @@ body.is-test { padding-top: 32px; box-sizing: border-box; }
  * Attaches a VCH object to the global scope (this / window / global).
  */
 var VCH = (function () {
-  var APP_VERSION = '0.4.0';
+  var APP_VERSION = '0.5.0';
   var TZ_NAME = 'Asia/Kuching';
   var TZ_OFFSET_MINUTES = 480; // Asia/Kuching / Kuala Lumpur (UTC+8, no daylight saving)
   var DAY_MS = 86400000;
@@ -418,6 +424,13 @@ var VCH = (function () {
   var DEFAULT_API_URL = '__TEST_API_URL__';
 
   var RELEASE_NOTES = [
+    { version: '0.5.0', date: '2026-12-14', notes: [
+      'Sign in with your 5-digit QCC ID, then your 6-digit PIN.',
+      'If your PIN is still 000000 you are asked to pick your own PIN (typed twice) before carrying on.',
+      'Already logged in to QCC Core or the QCC home page on this browser? Vouchers opens without asking again.',
+      'If a manager resets your PIN or marks you Left in Core, your voucher login ends within a few minutes.',
+      'The number pad works with a keyboard too: digits, Backspace, Escape to clear, Enter to go.'
+    ] },
     { version: '0.4.0', date: '2026-12-05', notes: [
       'Shared IDs (for example East Malaysia Vouchers) ask the person to type their own name when marking a voucher used.',
       'The sheet records the typed name, the shared ID, and the shared account name in a new Shared ID used column.'
@@ -948,7 +961,8 @@ var VCH_APP = (function () {
   var mode = 'standalone';
   var state = {
     apiUrl: '', deviceId: '', outlets: [], configLoaded: false,
-    token: '', user: null, current: null, busy: false, openRow: '', lastList: null, pin: ''
+    token: '', user: null, current: null, busy: false, openRow: '', lastList: null, pin: '',
+    step: 'id', loginId: '', loginPin: '', newPin: ''
   };
 
   function $(id) { return document.getElementById(id); }
@@ -985,21 +999,23 @@ var VCH_APP = (function () {
       if (!raw) return null;
       var s = JSON.parse(raw);
       if (!s || typeof s !== 'object') return null;
-      if (!s.pinHash || !/^[0-9a-f]{64}$/i.test(String(s.pinHash))) return null;
+      // qcc_session v2 holds a Core login token (never a PIN). v1 (pinHash) counts as logged out.
+      if (s.v !== 2 || s.env !== QCC_SESSION_ENV || s.pinHash !== undefined) return null;
+      if (!/^\d{5}$/.test(String(s.id || '')) || !/^\d{5}\.\d+\.[0-9a-f]+\.[0-9a-f]{64}$/.test(String(s.token || '')) || !s.deviceId) return null;
       var exp = VCH.sessionExpiryMs(s);
       if (!exp || exp <= Date.now()) return null;
       return s;
     } catch (e) { return null; }
   }
 
-  // Same shape the QCC home page writes (v, env, apps array, expiresAt as epoch ms),
-  // so a sign-in here is accepted by the hub. Extra fields are filled when Core sends them.
+  // Same shape the QCC home page writes (qcc_session v2: Core token + the device it was issued to),
+  // so a login here is accepted by the hub and the other QCC apps. No PIN is ever stored.
   function writeHubSession(login) {
-    if (!login || !login.pinHash) return;
-    var exp = VCH.sessionExpiryMs({ expiresAt: login.expiresAt });
-    if (!exp) exp = Date.now() + 4 * 3600 * 1000;
+    if (!login || !login.coreToken || !login.coreDeviceId) return;
+    var exp = VCH.sessionExpiryMs({ expiresAt: login.coreExpiresAt });
+    if (!exp || exp <= Date.now()) return;
     var rec = {
-      v: 1,
+      v: 2,
       env: QCC_SESSION_ENV,
       id: String(login.id || ''),
       name: String(login.name || ''),
@@ -1009,8 +1025,8 @@ var VCH_APP = (function () {
       apps: VCH.normalizeList(login.apps),
       sites: VCH.normalizeList(login.sites),
       shared: VCH.isShared(login.shared),
-      pinHash: String(login.pinHash).toLowerCase(),
-      deviceId: String(state.deviceId || ''),
+      token: String(login.coreToken),
+      deviceId: String(login.coreDeviceId),
       createdAt: Date.now(),
       expiresAt: exp
     };
@@ -1133,26 +1149,65 @@ var VCH_APP = (function () {
     });
   }
 
-  /* ---------- PIN keypad ---------- */
+  /* ---------- ID + PIN keypad ---------- */
+  // Steps: 'id' (5-digit QCC ID) -> 'pin' (6-digit PIN) -> signed in.
+  // PIN still 000000: 'new' (pick a PIN) -> 'new2' (type it again) -> changePin -> signed in.
+  var LOGIN_PROMPTS = {
+    id: 'Type your 5-digit QCC ID.',
+    pin: 'Type your 6-digit PIN.',
+    'new': 'Default PIN detected. Please enter a new 6-digit PIN.',
+    new2: 'Enter the new PIN again'
+  };
+  function padMax() { return state.step === 'id' ? 5 : 6; }
   function renderPin() {
     var n = state.pin.length;
+    var max = padMax();
     var dots = '';
-    for (var i = 0; i < 5; i++) dots += i < n ? '●' : '○';
+    for (var i = 0; i < max; i++) dots += i < n ? '●' : '○';
     setText('pin-display', dots);
-    if ($('in-id')) $('in-id').value = state.pin;
+    setText('login-hint', LOGIN_PROMPTS[state.step] || LOGIN_PROMPTS.id);
+    setText('login-who', state.step === 'id' ? '' : 'ID ' + state.loginId);
+    show('btn-login-back', state.step !== 'id');
+    var inp = $('in-id');
+    if (inp) {
+      inp.value = state.pin;
+      inp.setAttribute('maxlength', String(max));
+      inp.setAttribute('aria-label', state.step === 'id' ? 'QCC ID' : (state.step === 'pin' ? 'PIN' : 'New PIN'));
+    }
   }
   function setPin(v) {
-    state.pin = String(v || '').replace(/\D/g, '').slice(0, 5);
+    state.pin = String(v || '').replace(/\D/g, '').slice(0, padMax());
+    renderPin();
+  }
+  function setStep(step) {
+    state.step = step;
+    state.pin = '';
+    if (step === 'id') { state.loginId = ''; state.loginPin = ''; state.newPin = ''; }
     renderPin();
   }
   function onPad(k) {
     if (state.busy) return;
     if (k === 'back') setPin(state.pin.slice(0, -1));
+    else if (k === 'clear') setPin('');
     else if (k === 'go') doLogin();
-    else if (/^\d$/.test(k) && state.pin.length < 5) {
+    else if (/^\d$/.test(k) && state.pin.length < padMax()) {
       setPin(state.pin + k);
-      if (state.pin.length === 5) doLogin();
+      if (state.pin.length === padMax()) doLogin();
     }
+  }
+  // Keyboard on the sign-in pad: digits (top row and number pad), Backspace, Escape, Enter.
+  function onLoginKey(e) {
+    if (currentScreen() !== 'screen-login' || e.ctrlKey || e.metaKey || e.altKey) return;
+    var t = e.target;
+    var tag = t && t.tagName ? String(t.tagName).toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return; // #in-id handles its own typing
+    var k = e.key;
+    var m = /^Numpad(\d)$/.exec(String(e.code || ''));
+    if (m && !/^\d$/.test(k)) k = m[1];
+    if (/^\d$/.test(k)) { e.preventDefault(); onPad(k); }
+    else if (k === 'Backspace') { e.preventDefault(); onPad('back'); }
+    else if (k === 'Escape') { e.preventDefault(); onPad('clear'); }
+    else if (k === 'Enter' || k === 'NumpadEnter') { e.preventDefault(); if (state.pin.length === padMax()) onPad('go'); }
   }
 
   /* ---------- login / logout ---------- */
@@ -1171,7 +1226,7 @@ var VCH_APP = (function () {
     ssSet(SS_TOKEN, res.token);
     ssSet(SS_USER, JSON.stringify(state.user));
     writeHubSession(res);
-    setPin('');
+    setStep('id');
     setText('e-login', '');
     showScreen('screen-check');
     if (!state.configLoaded) loadConfig();
@@ -1195,22 +1250,49 @@ var VCH_APP = (function () {
   function doLogin() {
     if (state.busy) return;
     setText('e-login', '');
-    var id = state.pin || ($('in-id') && $('in-id').value) || '';
-    id = String(id).trim();
-    if (!/^\d{5}$/.test(id)) { setText('e-login', 'Type your 5-digit ID.'); return; }
+    var v = String(state.pin || ($('in-id') && $('in-id').value) || '').replace(/\D/g, '');
+    if (state.step === 'id') {
+      if (!/^\d{5}$/.test(v)) { setText('e-login', 'Type your 5-digit ID.'); return; }
+      state.loginId = v;
+      setStep('pin');
+      return;
+    }
+    if (!/^\d{6}$/.test(v)) { setText('e-login', state.step === 'pin' ? 'Type your 6-digit PIN.' : 'PIN must be 6 digits.'); return; }
+    if (state.step === 'new') {
+      if (v === '000000') { setText('e-login', 'Pick a PIN other than 000000.'); setPin(''); return; }
+      state.newPin = v;
+      setStep('new2');
+      return;
+    }
+    if (state.step === 'new2') {
+      if (v !== state.newPin) { state.newPin = ''; setStep('new'); setText('e-login', 'PINs do not match. Try again.'); return; }
+      sendLogin('changePin', { id: state.loginId, pin: state.loginPin, newPin: state.newPin, newPin2: v });
+      return;
+    }
+    state.loginPin = v;
+    sendLogin('login', { id: state.loginId, pin: v });
+  }
+
+  function sendLogin(action, body) {
     state.busy = true;
-    api('login', withDevice({ id: id }))
+    api(action, withDevice(body))
       .then(function (res) {
-        if (!res || !res.ok) { setText('e-login', (res && res.error) || 'Could not sign in.'); setPin(''); return; }
-        acceptLogin(res);
+        if (res && res.ok) { acceptLogin(res); return; }
+        var reason = res && res.reason;
+        if (reason === 'mustchange') { setStep('new'); return; }
+        if (reason === 'newpin') { state.newPin = ''; setStep('new'); setText('e-login', res.error || 'Pick another PIN.'); return; }
+        // Logged in to Core but no voucher access: still share the QCC login with the other apps.
+        if (reason === 'noaccess') writeHubSession(res);
+        setStep('id'); // a wrong ID and a wrong PIN look the same, so start again from the ID
+        setText('e-login', (res && res.error) || 'Could not sign in.');
       })
-      .catch(function (err) { setText('e-login', shortErr(err)); setPin(''); })
+      .catch(function (err) { setStep('id'); setText('e-login', shortErr(err)); })
       .then(function () { state.busy = false; });
   }
 
   function doLogout() {
     clearLogin();
-    setPin('');
+    setStep('id');
     setText('e-login', '');
     showScreen('screen-login');
   }
@@ -1253,11 +1335,12 @@ var VCH_APP = (function () {
     if (canGas() || mode !== 'standalone') return Promise.resolve(false);
     var hub = readHubSession();
     if (!hub) return Promise.resolve(false);
-    return api('login', withDevice({ pinHash: String(hub.pinHash).toLowerCase() }))
+    return api('login', withDevice({ coreToken: String(hub.token), coreDeviceId: String(hub.deviceId) }))
       .then(function (res) {
         if (!res || !res.ok) {
-          // Keep a still-valid hub session if Core is only unreachable; clear it if the login is rejected.
-          if (res && res.reason !== 'unreachable') clearHubSession();
+          // Keep the shared login if Core is only unreachable or this person just has no voucher access;
+          // clear it when Core says the login has ended.
+          if (res && (res.reason === 'expired' || res.reason === 'inactive')) clearHubSession();
           return false;
         }
         acceptLogin(res);
@@ -1835,8 +1918,13 @@ var VCH_APP = (function () {
       while (b && b !== $('pin-pad') && !b.getAttribute('data-k')) b = b.parentNode;
       if (b && b.getAttribute('data-k')) onPad(b.getAttribute('data-k'));
     });
-    $('in-id').addEventListener('input', function () { setPin($('in-id').value); if (state.pin.length === 5) doLogin(); });
-    enter('in-id', doLogin);
+    $('in-id').addEventListener('input', function () { setPin($('in-id').value); if (state.pin.length === padMax()) doLogin(); });
+    $('in-id').addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { e.preventDefault(); setPin(''); }
+    });
+    enter('in-id', function () { if (state.pin.length === padMax()) doLogin(); });
+    $('btn-login-back').addEventListener('click', function () { if (state.busy) return; setStep('id'); setText('e-login', ''); });
+    document.addEventListener('keydown', onLoginKey);
     $('tab-list').addEventListener('click', function () { switchTab('list'); loadList(); });
     $('tab-add').addEventListener('click', function () { switchTab('add'); });
     $('tab-bulk').addEventListener('click', function () { switchTab('bulk'); });
